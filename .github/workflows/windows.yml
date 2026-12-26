@@ -3,6 +3,7 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
+    paths: ['AGE-HiZ.patch', '.github/workflows/windows.yml', 'ci/full.cmake']
 permissions:
   contents: read
 concurrency:
@@ -42,7 +43,8 @@ jobs:
           Remove-Item Env:GIT_LFS_SKIP_SMUDGE
           git -c lfs.url=https://projects.blender.org/blender/blender.git/info/lfs lfs pull --include="release/**,assets/**,scripts/**,source/**,intern/**,extern/**"
           if ($env:AGE_VARIANT -eq 'full') {
-            git -C lib/windows_x64 lfs pull --exclude="llvm/debug/**,dpcpp/**,hiprt/**"
+            git -C lib/windows_x64 lfs pull --exclude="llvm/debug/**"
+            if ((Get-Item lib/windows_x64/dpcpp/lib/sycl9.lib).Length -lt 1024) {throw "Missing SYCL library"}
           } else {
             git -C lib/windows_x64 lfs pull --exclude="llvm/**,dpcpp/**,osl/**,hiprt/**,embree/**"
           }
