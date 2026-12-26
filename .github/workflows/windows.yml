@@ -10,6 +10,12 @@ concurrency:
   cancel-in-progress: true
 jobs:
   build:
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [full, lite, age]
+    env:
+      AGE_VARIANT: ${{ matrix.variant }}
     runs-on: windows-2022
     timeout-minutes: 300
     steps:
@@ -28,23 +34,39 @@ jobs:
           if ((git rev-parse HEAD) -ne "6dba84d904e6d8ed72ba6c96396bd0417bf821b5") { throw "Unexpected Blender revision" }
           # Windows checkout can convert patch context to CRLF. Restore the committed bytes.
           git -C .. -c core.autocrlf=false checkout-index --force -- AGE-HiZ.patch
-          git apply --check ../AGE-HiZ.patch
-          git apply ../AGE-HiZ.patch
+          if ($env:AGE_VARIANT -eq 'age') {
+            git apply --check ../AGE-HiZ.patch
+            git apply ../AGE-HiZ.patch
+          }
           git -c submodule.lib/windows_x64.update=checkout submodule update --init --depth 1 --checkout lib/windows_x64
           Remove-Item Env:GIT_LFS_SKIP_SMUDGE
           git -c lfs.url=https://projects.blender.org/blender/blender.git/info/lfs lfs pull --include="release/**,assets/**,scripts/**,source/**,intern/**,extern/**"
-          git -C lib/windows_x64 lfs pull --exclude="llvm/**,dpcpp/**,osl/**,hiprt/**,embree/**"
+          if ($env:AGE_VARIANT -eq 'full') {
+            git -C lib/windows_x64 lfs pull --exclude="llvm/debug/**,dpcpp/**,hiprt/**"
+          } else {
+            git -C lib/windows_x64 lfs pull --exclude="llvm/**,dpcpp/**,osl/**,hiprt/**,embree/**"
+          }
           Get-PSDrive D
       - name: Build portable Blender with Vulkan
         shell: cmd
         run: |
           call "%ProgramFiles%\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
-          cmake -S src -B build -G Ninja -C src/build_files/cmake/config/blender_lite.cmake -DCMAKE_BUILD_TYPE=Release -DWITH_VULKAN_BACKEND=ON -DWITH_PYTHON=ON -DWITH_PYTHON_INSTALL=ON -DWITH_GPU_SHADER_CPP_COMPILATION=OFF -DCMAKE_INSTALL_PREFIX="%CD%\portable" || exit /b 1
+          set "PRESET=src/build_files/cmake/config/blender_lite.cmake"
+          if "%AGE_VARIANT%"=="full" set "PRESET=ci/full.cmake"
+          cmake -S src -B build -G Ninja -C %PRESET% -DCMAKE_BUILD_TYPE=Release -DWITH_VULKAN_BACKEND=ON -DWITH_PYTHON=ON -DWITH_PYTHON_INSTALL=ON -DWITH_GPU_SHADER_CPP_COMPILATION=OFF -DCMAKE_INSTALL_PREFIX="%CD%\portable" || exit /b 1
           cmake --build build --parallel 4 --target install || exit /b 1
           portable\blender.exe --background --factory-startup --disable-autoexec --python-exit-code 1 --python-expr "import bpy,numpy; assert bpy.app.version == (5,3,1); assert bpy.context.scene.render.engine == 'BLENDER_EEVEE'" || exit /b 1
+      - name: Evaluate packed Akina scene
+        shell: pwsh
+        run: |
+          Expand-Archive -LiteralPath fixtures/akina_touge_night.zip -DestinationPath scene
+          ./portable/blender.exe --background --factory-startup --disable-autoexec scene/akina_touge_night.blend --python-exit-code 1 --python ci/validate.py
+          if ($LASTEXITCODE -ne 0) { throw "Scene validation failed" }
+          Copy-Item akina-report.json portable/
+          Get-Content akina-report.json | Add-Content $env:GITHUB_STEP_SUMMARY
       - uses: actions/upload-artifact@v4
         with:
-          name: AGE-EEVEE-Win64
+          name: AGE-EEVEE-Win64-${{ matrix.variant }}
           path: portable/
           if-no-files-found: error
           retention-days: 7
