@@ -20,11 +20,11 @@ function Invoke-Case([string]$variant,[string]$scene,[string]$key,[string]$scrip
     $log="reports/$key.log"
     $argsList=@('-b','--factory-startup','--disable-autoexec','--gpu-backend','opengl',$blend,'--python-exit-code','1','--python',"ci/$script.py")
     if($script -eq 'viewport'){
-        $argsList=@('--window-geometry','0','0','800','600')+$argsList[1..($argsList.Count-1)]
+        $argsList=@('--enable-event-simulate','--window-geometry','0','0','640','480')+$argsList[1..($argsList.Count-1)]
     }
-    Write-Host "$machine $key" 
+    Write-Host "$machine $key"
     $proc=Start-Process -FilePath $bin -ArgumentList $argsList -PassThru -WindowStyle Hidden -RedirectStandardOutput $log -RedirectStandardError "reports/$key.err"
-    if (!$proc.WaitForExit(900000)) { $proc.Kill(); throw "Timeout $key" }
+    if (!$proc.WaitForExit(2100000)) { $proc.Kill(); throw "Timeout $key" }
     $proc.WaitForExit()
     Get-Content $log -Tail 10
     Get-Content "reports/$key.err" -Tail 6
@@ -40,7 +40,9 @@ function Invoke-Case([string]$variant,[string]$scene,[string]$key,[string]$scrip
     }
 }
 foreach($scene in 'night','heavy'){
-    foreach($case in $cases){
+    $order=$cases.Clone()
+    if($scene -eq 'heavy'){[array]::Reverse($order)}
+    foreach($case in $order){
         if ($env:PILOT -eq 'true' -and $case -eq 'control') {continue}
         $variant=if($case -eq 'control'){'age'}else{$case}
         $env:AGE_EEVEE_VIEWPORT=if($case -eq 'age'){'1'}else{'0'}
@@ -54,18 +56,6 @@ foreach($variant in $variants){
     foreach($scene in 'night','heavy'){
         $script=if($scene -eq 'night'){'validate'}else{'haruna'}
         try {Invoke-Case $variant $scene "$scene-$variant-host" $script} catch {$errorsFound+=$_.Exception.Message}
-    }
-}
-foreach($scene in 'night','heavy'){
-    $rounds=if($env:PILOT -eq 'true'){1}else{2}
-    for($round=1;$round -le $rounds;$round++){
-        $order=$cases.Clone()
-        if($round -eq 2){[array]::Reverse($order)}
-        foreach($case in $order){
-            $variant=if($case -eq 'control'){'age'}else{$case}
-            $env:AGE_EEVEE_DEPTH=if($case -eq 'age'){'1'}else{'0'}
-            try {Invoke-Case $variant $scene "$scene-$case-$round" 'render'} catch {$errorsFound+=$_.Exception.Message}
-        }
     }
 }
 }

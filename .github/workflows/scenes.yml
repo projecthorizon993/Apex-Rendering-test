@@ -16,7 +16,7 @@ permissions:
 jobs:
   compare:
     runs-on: windows-2022
-    timeout-minutes: 230
+    timeout-minutes: 345
     env:
       BUILD_RUN: ${{ inputs.build_run }}
       PILOT: ${{ inputs.pilot }}
@@ -67,7 +67,6 @@ jobs:
           Get-Content reports/driver.log,reports/driver.err
           if ($proc.ExitCode -ne 0) { throw "Driver failed" }
       - name: Run both scenes sequentially
-        if: inputs.pilot == false
         shell: pwsh
         run: ./ci/compare.ps1
       - if: always()

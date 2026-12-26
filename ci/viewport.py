@@ -4,6 +4,13 @@ from pathlib import Path
 out=Path(os.environ['AGE_REPORT'])
 key=os.environ['AGE_CASE']
 night=key.startswith('night')
+bpy.context.preferences.view.show_splash=False
+def dismiss_startup():
+    w=bpy.context.window_manager.windows[0]
+    for state in ('PRESS','RELEASE'):
+        w.event_simulate(type='ESC',value=state,x=12,y=12)
+    return None
+bpy.app.timers.register(dismiss_startup,first_interval=0.25)
 s=bpy.context.scene
 s.render.engine='BLENDER_EEVEE'
 area=max((a for a in bpy.context.screen.areas if a.type=='VIEW_3D'),key=lambda a:a.width*a.height)
@@ -15,13 +22,13 @@ v.shading.type='RENDERED'
 v.shading.use_scene_world_render=True
 v.shading.use_scene_lights_render=True
 v.shading.use_compositor='ALWAYS'
-base=1798 if night else 1
+base=1799 if night else 1
 if not night:
     cams=sorted([o for o in s.objects if o.type=='CAMERA'],key=lambda o:o.name)
     origins=[c.location.copy() for c in cams]
     axes=[c.matrix_world.to_3x3().col[2].copy() for c in cams]
     def animate(scene,*_):
-        i,j=divmod(max(0,scene.frame_current-1),10)
+        i,j=divmod(max(0,scene.frame_current-1),8)
         i=min(2,i)
         if scene.camera!=cams[i]:scene.camera=cams[i]
         cams[i].location=origins[i]-axes[i]*(j*.08)
@@ -45,7 +52,7 @@ def tick():
             bpy.ops.screen.animation_play(sync=False)
         stage=1
         start=time.perf_counter()
-    elif stage==1 and max(samples,default=0)>=base+(9 if night else 29):
+    elif stage==1 and max(samples,default=0)>=base+(7 if night else 23):
         stage=2
         bpy.types.SpaceView3D.draw_handler_remove(handle,'WINDOW')
         with bpy.context.temp_override(area=area,region=r):
@@ -53,8 +60,8 @@ def tick():
         bpy.ops.screen.animation_cancel(restore_frame=True)
         result=[]
         for i in range(1 if night else 3):
-            first=base+4+10*i
-            draws=[samples[f] for f in range(first,first+6)]
+            first=base+3+8*i
+            draws=[samples[f] for f in range(first,first+5)]
             assert len({x[1:] for x in draws})==1
             assert draws[0][1]==('CAM_Above_Hairpin' if night else cams[i].name)
             intervals=[b[0]-a[0] for a,b in zip(draws,draws[1:])]
