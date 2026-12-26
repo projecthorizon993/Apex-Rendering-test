@@ -38,7 +38,7 @@ jobs:
           if ($env:PILOT -eq 'true') {
             gh run download $env:BUILD_RUN -R $env:GITHUB_REPOSITORY -n AGE-EEVEE-Win64 -D bins/age
           } else {
-            foreach ($variant in 'full','lite','age') {
+            foreach ($variant in 'lite','age') {
               gh run download $env:BUILD_RUN -R $env:GITHUB_REPOSITORY -n "AGE-EEVEE-Win64-$variant" -D "bins/$variant"
             }
           }
@@ -66,11 +66,35 @@ jobs:
           if (!$proc.WaitForExit(180000)) { $proc.Kill() }
           Get-Content reports/driver.log,reports/driver.err
           if ($proc.ExitCode -ne 0) { throw "Driver failed" }
-      - name: Run both scenes sequentially
+      - name: Run Lite and both AGE modes sequentially
         shell: pwsh
+        env:
+          PHASE: partial
+        run: ./ci/compare.ps1
+      - name: Stage full build on this VM
+        if: ${{ !cancelled() && !inputs.pilot }}
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          for ($i=0;$i -lt 40;$i++) {
+            $run=gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/$env:BUILD_RUN" | ConvertFrom-Json
+            if ($run.head_sha -ne (Get-Content reports/source.txt)) {throw "Revision changed"}
+            if ($run.status -eq 'completed') {break}
+            Start-Sleep -Seconds 60
+          }
+          gh run download $env:BUILD_RUN -R $env:GITHUB_REPOSITORY -n AGE-EEVEE-Win64-full -D bins/full
+          $gl=Get-ChildItem mesa -Filter opengl32.dll -Recurse | Where-Object { $_.Directory.Name -eq 'x64' } | Select-Object -First 1
+          Get-ChildItem $gl.DirectoryName -Filter '*.dll' | Where-Object {$_.Name -match 'opengl32|libglapi|libgallium|libLLVM|gallium_wgl|libEGL|libglsl'} | Copy-Item -Destination bins/full
+      - name: Run full build on the same VM
+        if: ${{ !cancelled() && !inputs.pilot }}
+        shell: pwsh
+        env:
+          PHASE: full
         run: ./ci/compare.ps1
       - name: Verify measurement conditions and summarize
-        if: inputs.pilot == false
+        if: ${{ !cancelled() && !inputs.pilot }}
         shell: pwsh
         run: python ci/summary.py
       - if: always()

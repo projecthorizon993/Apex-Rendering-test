@@ -7,6 +7,14 @@ $env:OMP_NUM_THREADS='4'
 $env:LP_NUM_THREADS='4'
 $variants=if($env:PILOT -eq 'true'){@('age')}else{@('full','lite','age')}
 $cases=if($env:PILOT -eq 'true'){@('control','age')}else{@('full','lite','control','age')}
+if ($env:PHASE -eq 'partial' -and $env:PILOT -ne 'true') {
+    $cases=@('lite','control','age')
+    $variants=@('lite','age')
+}
+if ($env:PHASE -eq 'full') {
+    $cases=@('full')
+    $variants=@('full')
+}
 $errorsFound=@()
 $machine=$env:COMPUTERNAME
 $cpu=(Get-CimInstance Win32_Processor | Select-Object -First 1).Name
@@ -59,4 +67,4 @@ foreach($variant in $variants){
     }
 }
 }
-if ($errorsFound.Count){$errorsFound | Tee-Object -FilePath reports/failures.txt;throw 'One or more checks failed'}
+if ($errorsFound.Count){$errorsFound | Tee-Object -FilePath "reports/$env:PHASE-failures.txt";throw 'One or more checks failed'}
