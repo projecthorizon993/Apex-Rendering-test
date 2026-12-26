@@ -1,0 +1,10 @@
+Road geometry derived from © OpenStreetMap contributors, ODbL 1.0.
+https://www.openstreetmap.org/copyright
+https://www.openstreetmap.org/way/691869703
+Terrain processed from Geospatial Information Authority of Japan (GSI)
+Maps, elevation tiles DEM5A, zoom 15. https://maps.gsi.go.jp/development/ichiran.html
+Local origin 138.905 E, 36.491 N, 700 m elevation. Heights smoothed along
+the road. The terrain is intended for road-level views. Outer edges are
+cropped or extended. Lane widths, banking, cut slopes, signs, barriers,
+forest, lighting and driving lines are artistic approximations. The scene
+covers the descent only. It omits side streets, buildings and the lake.

@@ -1,0 +1,55 @@
+name: Akina and Haruna scene tests
+on:
+  workflow_dispatch:
+    inputs:
+      build_run:
+        description: Successful AGE EEVEE Windows run ID on main
+        required: true
+        type: string
+permissions:
+  contents: read
+  actions: read
+jobs:
+  scenes:
+    runs-on: windows-2022
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [full, lite, age]
+    env:
+      AGE_VARIANT: ${{ matrix.variant }}
+      BUILD_RUN: ${{ inputs.build_run }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify artifact provenance
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ($env:BUILD_RUN -notmatch '^\d+$') { throw "Invalid run" }
+          $run = gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/$env:BUILD_RUN" | ConvertFrom-Json
+          if ($run.path -ne '.github/workflows/windows.yml' -or $run.head_branch -ne 'main' -or $run.event -notin 'push','workflow_dispatch' -or $run.head_repository.full_name -ne $env:GITHUB_REPOSITORY) { throw "Unexpected build" }
+      - uses: actions/download-artifact@v4
+        with:
+          name: AGE-EEVEE-Win64-${{ matrix.variant }}
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.build_run }}
+          path: portable
+      - name: Evaluate both scenes with scripts disabled
+        shell: pwsh
+        run: |
+          Expand-Archive fixtures/akina_touge_night.zip night
+          Expand-Archive fixtures/haruna.zip heavy
+          ./portable/blender.exe -b --factory-startup --disable-autoexec night/akina_touge_night.blend --python-exit-code 1 --python ci/validate.py
+          if ($LASTEXITCODE) { throw "Akina validation failed" }
+          ./portable/blender.exe -b --factory-startup --disable-autoexec heavy/haruna.blend --python-exit-code 1 --python ci/haruna.py
+          if ($LASTEXITCODE) { throw "Haruna validation failed" }
+          Get-Content akina-report.json,haruna-report.json | Add-Content $env:GITHUB_STEP_SUMMARY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: scene-reports-${{ matrix.variant }}
+          path: '*-report.json'
+          retention-days: 14
