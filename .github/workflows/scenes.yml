@@ -1,55 +1,68 @@
-name: Akina and Haruna scene tests
+name: Same VM EEVEE comparison
 on:
   workflow_dispatch:
     inputs:
       build_run:
-        description: Successful AGE EEVEE Windows run ID on main
+        description: AGE EEVEE Windows run on main
         required: true
         type: string
+      pilot:
+        description: Check driver with the earlier AGE-only artifact
+        type: boolean
+        default: false
 permissions:
   contents: read
   actions: read
 jobs:
-  scenes:
+  compare:
     runs-on: windows-2022
-    timeout-minutes: 25
-    strategy:
-      fail-fast: false
-      matrix:
-        variant: [full, lite, age]
+    timeout-minutes: 230
     env:
-      AGE_VARIANT: ${{ matrix.variant }}
       BUILD_RUN: ${{ inputs.build_run }}
+      PILOT: ${{ inputs.pilot }}
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Verify artifact provenance
+      - name: Verify source and stage portable builds
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          $PSNativeCommandUseErrorActionPreference = $true
           if ($env:BUILD_RUN -notmatch '^\d+$') { throw "Invalid run" }
           $run = gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/$env:BUILD_RUN" | ConvertFrom-Json
           if ($run.path -ne '.github/workflows/windows.yml' -or $run.head_branch -ne 'main' -or $run.event -notin 'push','workflow_dispatch' -or $run.head_repository.full_name -ne $env:GITHUB_REPOSITORY) { throw "Unexpected build" }
-      - uses: actions/download-artifact@v4
-        with:
-          name: AGE-EEVEE-Win64-${{ matrix.variant }}
-          github-token: ${{ github.token }}
-          run-id: ${{ inputs.build_run }}
-          path: portable
-      - name: Evaluate both scenes with scripts disabled
-        shell: pwsh
-        run: |
+          New-Item -ItemType Directory reports
+          $run.head_sha | Set-Content reports/source.txt
+          if ($env:PILOT -eq 'true') {
+            gh run download $env:BUILD_RUN -R $env:GITHUB_REPOSITORY -n AGE-EEVEE-Win64 -D bins/age
+          } else {
+            foreach ($variant in 'full','lite','age') {
+              gh run download $env:BUILD_RUN -R $env:GITHUB_REPOSITORY -n "AGE-EEVEE-Win64-$variant" -D "bins/$variant"
+            }
+          }
           Expand-Archive fixtures/akina_touge_night.zip night
           Expand-Archive fixtures/haruna.zip heavy
-          ./portable/blender.exe -b --factory-startup --disable-autoexec night/akina_touge_night.blend --python-exit-code 1 --python ci/validate.py
-          if ($LASTEXITCODE) { throw "Akina validation failed" }
-          ./portable/blender.exe -b --factory-startup --disable-autoexec heavy/haruna.blend --python-exit-code 1 --python ci/haruna.py
-          if ($LASTEXITCODE) { throw "Haruna validation failed" }
-          Get-Content akina-report.json,haruna-report.json | Add-Content $env:GITHUB_STEP_SUMMARY
-      - uses: actions/upload-artifact@v4
+      - name: Stage a pinned software OpenGL driver in each portable directory
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          curl.exe --fail -L --retry 3 https://github.com/pal1000/mesa-dist-win/releases/download/26.3.3/mesa3d-26.3.3-release-msvc.7z -o mesa.7z
+          if ((Get-FileHash mesa.7z).Hash -ne '13e1eac06eae95235d9fc539479e76249aae620073db2a9f3724c25a4d92f48c') {throw "Mesa digest mismatch"}
+          7z x mesa.7z -omesa -y | Out-Null
+          $gl=Get-ChildItem mesa -Filter opengl32.dll -Recurse | Where-Object { $_.Directory.Name -eq 'x64' } | Select-Object -First 1
+          if (!$gl){Get-ChildItem mesa -Recurse -Filter opengl32.dll;throw 'Missing Mesa driver'}
+          Get-ChildItem $gl.DirectoryName -Filter '*.dll' | Select-Object Name
+          foreach ($bin in Get-ChildItem bins -Directory) {
+            Get-ChildItem $gl.DirectoryName -Filter '*.dll' | Where-Object {$_.Name -match 'opengl32|libglapi|libgallium|libLLVM|gallium_wgl|libEGL|libglapi|libglsl'} | Copy-Item -Destination $bin.FullName
+          }
+      - name: Run both scenes sequentially
+        shell: pwsh
+        run: ./ci/compare.ps1
+      - if: always()
+        uses: actions/upload-artifact@v4
         with:
-          name: scene-reports-${{ matrix.variant }}
-          path: '*-report.json'
+          name: same-vm-reports
+          path: reports/
           retention-days: 14
