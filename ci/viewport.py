@@ -39,7 +39,7 @@ samples={}
 start=time.perf_counter()
 def draw():
     if bpy.context.area==area and stage==1 and bpy.context.screen.is_animation_playing:
-        samples.setdefault(s.frame_current,(time.perf_counter(),s.camera.name,r.width,r.height))
+        samples.setdefault(s.frame_current,(time.perf_counter(),s.camera.name,r.width,r.height,tuple(round(x,4) for row in s.camera.matrix_world for x in row)))
         print('DRAW',s.frame_current,flush=True)
 handle=bpy.types.SpaceView3D.draw_handler_add(draw,(),'WINDOW','POST_PIXEL')
 def tick():
@@ -62,10 +62,10 @@ def tick():
         for i in range(1 if night else 3):
             first=base+3+8*i
             draws=[samples[f] for f in range(first,first+5)]
-            assert len({x[1:] for x in draws})==1
+            assert len({x[1:4] for x in draws})==1
             assert draws[0][1]==('CAM_Above_Hairpin' if night else cams[i].name)
             intervals=[b[0]-a[0] for a,b in zip(draws,draws[1:])]
-            result.append(dict(camera=draws[0][1],size=draws[0][2:],first=first,
+            result.append(dict(camera=draws[0][1],size=draws[0][2:4],camera_matrix=[x[4] for x in draws],first=first,
                 intervals=intervals,fps=1/statistics.mean(intervals),device=gpu.platform.renderer_get()))
         (out/(key+'.json')).write_text(json.dumps(result,indent=2))
         start=time.perf_counter()
