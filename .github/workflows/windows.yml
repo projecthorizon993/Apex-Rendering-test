@@ -26,6 +26,8 @@ jobs:
           Set-Location src
           git config core.autocrlf false
           if ((git rev-parse HEAD) -ne "6dba84d904e6d8ed72ba6c96396bd0417bf821b5") { throw "Unexpected Blender revision" }
+          # Windows checkout can convert patch context to CRLF. Restore the committed bytes.
+          git -C .. -c core.autocrlf=false checkout-index --force -- AGE-HiZ.patch
           git apply --check ../AGE-HiZ.patch
           git apply ../AGE-HiZ.patch
           git -c submodule.lib/windows_x64.update=checkout submodule update --init --depth 1 --checkout lib/windows_x64
