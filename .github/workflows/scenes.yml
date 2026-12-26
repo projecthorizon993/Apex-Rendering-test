@@ -57,7 +57,17 @@ jobs:
           foreach ($bin in Get-ChildItem bins -Directory) {
             Get-ChildItem $gl.DirectoryName -Filter '*.dll' | Where-Object {$_.Name -match 'opengl32|libglapi|libgallium|libLLVM|gallium_wgl|libEGL|libglapi|libglsl'} | Copy-Item -Destination $bin.FullName
           }
+      - name: Verify EEVEE driver and render a warmup
+        shell: pwsh
+        run: |
+          $env:GALLIUM_DRIVER='llvmpipe'
+          $env:LP_NUM_THREADS='4'
+          $proc=Start-Process -FilePath (Resolve-Path bins/age/blender.exe).Path -ArgumentList '-b --factory-startup --disable-autoexec --gpu-backend opengl --python-exit-code 1 --python ci/driver.py' -PassThru -WindowStyle Hidden -RedirectStandardOutput reports/driver.log -RedirectStandardError reports/driver.err
+          if (!$proc.WaitForExit(180000)) { $proc.Kill() }
+          Get-Content reports/driver.log,reports/driver.err
+          if ($proc.ExitCode -ne 0) { throw "Driver failed" }
       - name: Run both scenes sequentially
+        if: inputs.pilot == false
         shell: pwsh
         run: ./ci/compare.ps1
       - if: always()
