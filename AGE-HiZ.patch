@@ -1,5 +1,93 @@
+diff --git a/source/blender/draw/engines/eevee/eevee_film.cc b/source/blender/draw/engines/eevee/eevee_film.cc
+index 8dff47fd..8fe82581 100644
+--- a/source/blender/draw/engines/eevee/eevee_film.cc
++++ b/source/blender/draw/engines/eevee/eevee_film.cc
+@@ -371,7 +371,7 @@ void Film::init(const int2 &extent, const rcti *output_rect)
+   {
+     data_.scaling_factor = 1;
+     if (inst_.is_viewport()) {
+-      data_.scaling_factor = BKE_render_preview_pixel_size(&inst_.scene->r);
++      data_.scaling_factor = inst_.age_preview_size();
+     }
+     /* Sharpen the LODs (1.5x) to avoid TAA filtering causing over-blur (see #122941). */
+     data_.texture_lod_bias = 1.0f / (data_.scaling_factor * 1.5f);
+diff --git a/source/blender/draw/engines/eevee/eevee_instance.cc b/source/blender/draw/engines/eevee/eevee_instance.cc
+index bb009b7e..7f1f36b7 100644
+--- a/source/blender/draw/engines/eevee/eevee_instance.cc
++++ b/source/blender/draw/engines/eevee/eevee_instance.cc
+@@ -10,6 +10,10 @@
+ 
+ #include "CLG_log.h"
+ 
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++
+ #include "BKE_camera.h"
+ #include "BKE_global.hh"
+ #include "BKE_object.hh"
+@@ -46,6 +50,12 @@
+ 
+ namespace blender::eevee {
+ 
++int Instance::age_preview_size() const
++{
++  const int size = BKE_render_preview_pixel_size(&scene->r);
++  return age_interactive && size < 2 ? 2 : size;
++}
++
+ CLG_LogRef Instance::log = {"eevee"};
+ 
+ void *Instance::debug_scope_render_frame = nullptr;
+@@ -228,6 +238,19 @@ void Instance::init(const int2 &output_res,
+     BLI_rcti_rctf_copy(&lookdev_rect, &camera_border);
+   }
+ 
++  const char *age = std::getenv("AGE_EEVEE_VIEWPORT");
++  const bool moving = is_viewport() && !is_image_render && !is_viewport_image_render &&
++                      (is_navigating || is_playback || is_transforming) &&
++                      age && std::strcmp(age, "1") == 0;
++  if (moving != age_interactive) {
++    age_interactive = moving;
++    if (std::getenv("AGE_EEVEE_TRACE")) {
++      std::fprintf(stderr, "AGE viewport %s pixel size %d\n",
++                   moving ? "moving" : "settled", age_preview_size());
++    }
++    sampling.reset();
++  }
++
+   anisotropic_filtering = GPU_anisotropic_filtering_flags(scene->r.anisotropic_filter);
+ 
+   sampling.init(scene);
+diff --git a/source/blender/draw/engines/eevee/eevee_instance.hh b/source/blender/draw/engines/eevee/eevee_instance.hh
+index a1d6493d..59257bb0 100644
+--- a/source/blender/draw/engines/eevee/eevee_instance.hh
++++ b/source/blender/draw/engines/eevee/eevee_instance.hh
+@@ -171,6 +171,9 @@ class Instance : public DrawEngine {
+   bool is_playback = false;
+   /** True if current viewport is drawn during navigation operator. */
+   bool is_navigating = false;
++  /* AGE changes the internal extent only while interacting. */
++  bool age_interactive = false;
++  int age_preview_size() const;
+   /** True if current viewport is drawn during painting operator. */
+   bool is_painting = false;
+   /** True if current viewport is drawn during transforming operator. */
+diff --git a/source/blender/draw/engines/eevee/eevee_sampling.cc b/source/blender/draw/engines/eevee/eevee_sampling.cc
+index 0c41a9ac..0cf3fb94 100644
+--- a/source/blender/draw/engines/eevee/eevee_sampling.cc
++++ b/source/blender/draw/engines/eevee/eevee_sampling.cc
+@@ -50,7 +50,7 @@ void Sampling::init(const Scene *scene)
+ 
+   if (inst_.is_viewport()) {
+     /* We can't rely on the film module as it is initialized later. */
+-    int pixel_size = BKE_render_preview_pixel_size(&inst_.scene->r);
++    int pixel_size = inst_.age_preview_size();
+     if (pixel_size > 1) {
+       /* Enforce to render at least all the film pixel once. */
+       sample_count_ = max_ii(sample_count_, square_i(pixel_size));
 diff --git a/source/blender/draw/engines/eevee/eevee_volume.cc b/source/blender/draw/engines/eevee/eevee_volume.cc
-index 8893ec55..afe74b48 100644
+index 8893ec55..0e801320 100644
 --- a/source/blender/draw/engines/eevee/eevee_volume.cc
 +++ b/source/blender/draw/engines/eevee/eevee_volume.cc
 @@ -10,6 +10,10 @@
@@ -13,19 +101,54 @@ index 8893ec55..afe74b48 100644
  #include "GPU_capabilities.hh"
  
  #include "GPU_debug.hh"
-@@ -55,6 +59,11 @@ void VolumeModule::init()
+@@ -55,6 +59,21 @@ void VolumeModule::init()
          scene_eval->eevee.volumetric_tile_size);
    }
  
-+  /* AGE is limited to offline views where EEVEE disables temporal reprojection. */
++  /* Modes 2 and 3 alternate the refreshed depth slices during camera navigation. */
 +  const char *age_depth = std::getenv("AGE_EEVEE_DEPTH");
 +  data_.age_depth_enabled = inst_.is_image_render && !inst_.is_viewport() &&
 +                            !inst_.camera.is_panoramic() && (tile_size & (tile_size - 1)) == 0 &&
 +                            age_depth && std::strcmp(age_depth, "1") == 0;
++  if (age_previous_interactive_ != inst_.age_interactive) {
++    valid_history_ = false;
++    age_previous_interactive_ = inst_.age_interactive;
++  }
++  if (inst_.age_interactive && !inst_.camera.is_panoramic() &&
++      (tile_size & (tile_size - 1)) == 0) {
++    age_phase_ ^= 1;
++    data_.age_depth_enabled = (inst_.is_navigating && !inst_.is_transforming && !inst_.is_playback) ?
++                                  2 + age_phase_ : 4;
++  }
    data_.tile_size = tile_size;
    data_.tile_size_lod = int(log2(tile_size));
    data_.tex_size = tex_size;
-@@ -312,6 +321,7 @@ void VolumeModule::end_sync()
+@@ -179,6 +198,7 @@ void VolumeModule::end_sync()
+     scatter_tx_.previous().free();
+     extinction_tx_.current().free();
+     extinction_tx_.previous().free();
++    age_history_limit_tx_.free();
+     integrated_scatter_tx_.free();
+     integrated_transmit_tx_.free();
+ 
+@@ -249,6 +269,8 @@ void VolumeModule::end_sync()
+   occupancy_fb_.ensure(GPU_ATTACHMENT_TEXTURE(front_depth_tx_));
+ 
+   bool created = false;
++  const int2 limit_size = inst_.age_interactive ? int2(data_.tex_size) : int2(1);
++  created |= age_history_limit_tx_.ensure_2d(gpu::TextureFormat::SFLOAT_32, limit_size, usage);
+   created |= scatter_tx_.current().ensure_3d(
+       gpu::TextureFormat::UFLOAT_11_11_10, data_.tex_size, usage);
+   created |= extinction_tx_.current().ensure_3d(
+@@ -300,6 +322,7 @@ void VolumeModule::end_sync()
+   scatter_ps_.bind_image("in_emission_img", &prop_emission_tx_);
+   scatter_ps_.bind_image("in_phase_img", &prop_phase_tx_);
+   scatter_ps_.bind_image("in_phase_weight_img", &prop_phase_weight_tx_);
++  scatter_ps_.bind_texture("age_limit_tx", &age_history_limit_tx_);
+   scatter_ps_.bind_texture("scattering_history_tx", &scatter_tx_.previous(), history_sampler);
+   scatter_ps_.bind_texture("extinction_history_tx", &extinction_tx_.previous(), history_sampler);
+   scatter_ps_.bind_image("out_scattering_img", &scatter_tx_.current());
+@@ -312,13 +335,15 @@ void VolumeModule::end_sync()
    integration_ps_.init();
    integration_ps_.shader_set(inst_.shaders.static_shader_get(VOLUME_INTEGRATION));
    integration_ps_.bind_resources(inst_.uniform_data);
@@ -33,7 +156,16 @@ index 8893ec55..afe74b48 100644
    integration_ps_.bind_resources(inst_.sampling);
    integration_ps_.bind_texture("in_scattering_tx", &scatter_tx_.current());
    integration_ps_.bind_texture("in_extinction_tx", &extinction_tx_.current());
-@@ -477,6 +487,16 @@ void VolumeModule::draw_compute(View &main_view, int2 extent)
++  integration_ps_.bind_image("age_limit_img", &age_history_limit_tx_);
+   integration_ps_.bind_image("out_scattering_img", &integrated_scatter_tx_);
+   integration_ps_.bind_image("out_transmittance_img", &integrated_transmit_tx_);
+   /* Sync with the scatter pass. */
+-  integration_ps_.barrier(GPU_BARRIER_TEXTURE_FETCH);
++  integration_ps_.barrier(GPU_BARRIER_TEXTURE_FETCH | GPU_BARRIER_SHADER_IMAGE_ACCESS);
+   integration_ps_.dispatch(
+       math::divide_ceil(int2(data_.tex_size), int2(VOLUME_INTEGRATION_GROUP_SIZE)));
+ 
+@@ -477,6 +502,16 @@ void VolumeModule::draw_compute(View &main_view, int2 extent)
      inst_.shadows.render(main_view, extent);
    }
  
@@ -50,6 +182,21 @@ index 8893ec55..afe74b48 100644
    scatter_tx_.swap();
    extinction_tx_.swap();
  
+diff --git a/source/blender/draw/engines/eevee/eevee_volume.hh b/source/blender/draw/engines/eevee/eevee_volume.hh
+index 47c10dfa..82931c3d 100644
+--- a/source/blender/draw/engines/eevee/eevee_volume.hh
++++ b/source/blender/draw/engines/eevee/eevee_volume.hh
+@@ -97,6 +97,10 @@ class VolumeModule {
+ 
+   /* Volume Integration */
+   PassSimple integration_ps_ = {"Volumes.Integration"};
++  /* One valid slice count per XY column, consumed before integration overwrites it. */
++  Texture age_history_limit_tx_ = {"age_history_limit"};
++  bool age_previous_interactive_ = false;
++  int age_phase_ = 0;
+   Texture integrated_scatter_tx_;
+   Texture integrated_transmit_tx_;
+ 
 diff --git a/source/blender/draw/engines/eevee/eevee_volume_shared.hh b/source/blender/draw/engines/eevee/eevee_volume_shared.hh
 index 38342194..b38fe420 100644
 --- a/source/blender/draw/engines/eevee/eevee_volume_shared.hh
@@ -64,10 +211,18 @@ index 38342194..b38fe420 100644
  
  #ifndef GPU_SHADER
 diff --git a/source/blender/draw/engines/eevee/shaders/eevee_volume.bsl.hh b/source/blender/draw/engines/eevee/shaders/eevee_volume.bsl.hh
-index 24a111d1..45378356 100644
+index 24a111d1..2bee9f09 100644
 --- a/source/blender/draw/engines/eevee/shaders/eevee_volume.bsl.hh
 +++ b/source/blender/draw/engines/eevee/shaders/eevee_volume.bsl.hh
-@@ -206,10 +206,37 @@ template void foreach_visible<volume::LightEvalCtx, volume::Scatter>(
+@@ -116,6 +116,7 @@ struct Scatter {
+   [[resource_table]] ShadowRenderData shadow_data;
+   [[resource_table]] LightprobeVolumeRenderData lightprobe_volume_data;
+ 
++  [[sampler(10)]] sampler2D age_limit_tx;
+   [[sampler(0)]] sampler3D scattering_history_tx;
+   [[sampler(1)]] sampler3D extinction_history_tx;
+   /* Alias of UnifiedVolumeProperties::in_extinction_img but as a sampler. */
+@@ -206,10 +207,55 @@ template void foreach_visible<volume::LightEvalCtx, volume::Scatter>(
  
  namespace eevee::volume {
  
@@ -78,7 +233,7 @@ index 24a111d1..45378356 100644
 +{
 +  int count = uni.uniform_buf.volumes.tex_size.z;
 +  if (uni.uniform_buf.volumes.age_depth_enabled == 0 ||
-+      uni.uniform_buf.volumes.history_opacity > 0.0f || volume_uses_radial_depth(uni)) {
++      volume_uses_radial_depth(uni)) {
 +    return count;
 +  }
 +  int lod = uni.uniform_buf.volumes.tile_size_lod + 1;
@@ -97,6 +252,24 @@ index 24a111d1..45378356 100644
 +  return count;
 +}
 +
++/* A trilinear history sample must be valid in all four neighboring columns. */
++bool age_history_valid(const Uniform &uni, const Scatter &srt, float3 uvw)
++{
++  if (uni.uniform_buf.volumes.age_depth_enabled < 2) {
++    return true;
++  }
++  float3 pos = uvw * float3(uni.uniform_buf.volumes.tex_size) - 0.5f;
++  int2 base = int2(floor(pos.xy));
++  int2 last = uni.uniform_buf.volumes.tex_size.xy - int2(1);
++  int2 lo = clamp(base, int2(0), last);
++  int2 hi = clamp(base + int2(1), int2(0), last);
++  float limit = min(texelFetch(srt.age_limit_tx, lo, 0).r,
++                    texelFetch(srt.age_limit_tx, hi, 0).r);
++  limit = min(limit, texelFetch(srt.age_limit_tx, int2(lo.x, hi.y), 0).r);
++  limit = min(limit, texelFetch(srt.age_limit_tx, int2(hi.x, lo.y), 0).r);
++  return floor(pos.z) + 1.0f < limit;
++}
++
  /* Step 2 : Evaluate all light scattering for each froxels.
   * Also do the temporal reprojection to fight aliasing artifacts. */
  [[compute, local_size(VOLUME_GROUP_SIZE, VOLUME_GROUP_SIZE, VOLUME_GROUP_SIZE)]]
@@ -105,19 +278,52 @@ index 24a111d1..45378356 100644
                    [[resource_table]] const Uniform &uni,
                    [[resource_table]] const draw::View &views,
                    [[resource_table]] const Sampling &sampling,
-@@ -224,6 +251,11 @@ void scatter_main([[resource_table]] Scatter &srt,
+@@ -224,6 +270,27 @@ void scatter_main([[resource_table]] Scatter &srt,
  
    const ViewMatrices view = views.get(0);
  
 +  if (froxel.z >= age_slice_count(uni, view, hiz, froxel.xy)) {
-+    /* Integration uses the same bound, and offline rendering never samples history. */
++    /* Integration records this bound before the next frame can reuse these columns. */
++    return;
++  }
++
++  float3 history_coord = float3(-1.0f);
++  if (uni.uniform_buf.volumes.history_opacity > 0.0f) {
++    history_coord = volume_history_uvw_get(uni, view, froxel);
++    if (history_coord.x != -1.0f && !age_history_valid(uni, srt, history_coord)) {
++      history_coord = float3(-1.0f);
++    }
++  }
++  int mode = uni.uniform_buf.volumes.age_depth_enabled;
++  if ((mode == 2 || mode == 3) && history_coord.x != -1.0f && (froxel.z & 1) == mode - 2) {
++    float3 old_light = texture(srt.scattering_history_tx, history_coord).rgb;
++    float3 old_extinction = texture(srt.extinction_history_tx, history_coord).rgb;
++    imageStoreFast(srt.out_scattering_img, froxel, float4(old_light, 1.0f));
++    imageStoreFast(srt.out_extinction_img, froxel, float4(old_extinction, 1.0f));
 +    return;
 +  }
 +
    /* Emission. */
    float3 scattering = imageLoadFast(props.in_emission_img, froxel).rgb;
    float3 extinction = imageLoadFast(props.in_extinction_img, froxel).rgb;
-@@ -310,6 +342,7 @@ struct Integrate {
+@@ -280,7 +347,7 @@ void scatter_main([[resource_table]] Scatter &srt,
+ 
+   if (uni.uniform_buf.volumes.history_opacity > 0.0f) {
+     /* Temporal reprojection. */
+-    float3 uvw_history = volume_history_uvw_get(uni, view, froxel);
++    float3 uvw_history = history_coord;
+     if (uvw_history.x != -1.0f) {
+       float3 scattering_history = texture(srt.scattering_history_tx, uvw_history).rgb;
+       float3 extinction_history = texture(srt.extinction_history_tx, uvw_history).rgb;
+@@ -299,6 +366,7 @@ void scatter_main([[resource_table]] Scatter &srt,
+   imageStoreFast(srt.out_extinction_img, froxel, float4(extinction, 1.0f));
+ }
+ struct Integrate {
++  [[image(2, write, SFLOAT_32)]] image2D age_limit_img;
+   [[sampler(0)]] sampler3D in_scattering_tx;
+   [[sampler(1)]] sampler3D in_extinction_tx;
+ 
+@@ -310,6 +378,7 @@ struct Integrate {
   * scattered back to the viewer and the amount of transmittance. */
  [[compute, local_size(VOLUME_INTEGRATION_GROUP_SIZE, VOLUME_INTEGRATION_GROUP_SIZE, 1)]]
  void integration_main([[resource_table]] Integrate &srt,
@@ -125,12 +331,15 @@ index 24a111d1..45378356 100644
                        [[resource_table]] const draw::View &views,
                        [[resource_table]] const Uniform &uni,
                        [[global_invocation_id]] const uint3 global_id)
-@@ -349,7 +382,8 @@ void integration_main([[resource_table]] Integrate &srt,
+@@ -349,7 +418,11 @@ void integration_main([[resource_table]] Integrate &srt,
      prev_ray_len = view_cell.z;
    }
  
 -  for (int i = 0; i <= uni.uniform_buf.volumes.tex_size.z; i++) {
 +  int slice_count = age_slice_count(uni, view, hiz, texel);
++  if (uni.uniform_buf.volumes.age_depth_enabled >= 2) {
++    imageStoreFast(srt.age_limit_img, texel, float4(float(slice_count)));
++  }
 +  for (int i = 0; i < slice_count; i++) {
      int3 froxel = int3(texel, i);
  
