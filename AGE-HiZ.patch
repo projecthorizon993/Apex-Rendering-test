@@ -1,0 +1,137 @@
+diff --git a/source/blender/draw/engines/eevee/eevee_volume.cc b/source/blender/draw/engines/eevee/eevee_volume.cc
+index 8893ec55..afe74b48 100644
+--- a/source/blender/draw/engines/eevee/eevee_volume.cc
++++ b/source/blender/draw/engines/eevee/eevee_volume.cc
+@@ -10,6 +10,10 @@
+  * https://www.ea.com/frostbite/news/physically-based-unified-volumetric-rendering-in-frostbite
+  */
+ 
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++
+ #include "GPU_capabilities.hh"
+ 
+ #include "GPU_debug.hh"
+@@ -55,6 +59,11 @@ void VolumeModule::init()
+         scene_eval->eevee.volumetric_tile_size);
+   }
+ 
++  /* AGE is limited to offline views where EEVEE disables temporal reprojection. */
++  const char *age_depth = std::getenv("AGE_EEVEE_DEPTH");
++  data_.age_depth_enabled = inst_.is_image_render && !inst_.is_viewport() &&
++                            !inst_.camera.is_panoramic() && (tile_size & (tile_size - 1)) == 0 &&
++                            age_depth && std::strcmp(age_depth, "1") == 0;
+   data_.tile_size = tile_size;
+   data_.tile_size_lod = int(log2(tile_size));
+   data_.tex_size = tex_size;
+@@ -312,6 +321,7 @@ void VolumeModule::end_sync()
+   integration_ps_.init();
+   integration_ps_.shader_set(inst_.shaders.static_shader_get(VOLUME_INTEGRATION));
+   integration_ps_.bind_resources(inst_.uniform_data);
++  integration_ps_.bind_resources(inst_.hiz_buffer.front);
+   integration_ps_.bind_resources(inst_.sampling);
+   integration_ps_.bind_texture("in_scattering_tx", &scatter_tx_.current());
+   integration_ps_.bind_texture("in_extinction_tx", &extinction_tx_.current());
+@@ -477,6 +487,16 @@ void VolumeModule::draw_compute(View &main_view, int2 extent)
+     inst_.shadows.render(main_view, extent);
+   }
+ 
++  /* The update is a no-op when deferred shading already built this pyramid. */
++  inst_.hiz_buffer.update();
++  if (inst_.is_image_render && std::getenv("AGE_EEVEE_TRACE")) {
++    static thread_local int previous = -1;
++    const int active = data_.age_depth_enabled && data_.history_opacity == 0.0f;
++    if (previous != active) {
++      std::fprintf(stderr, "AGE: HiZ volume dispatch %s\n", active ? "enabled" : "disabled");
++      previous = active;
++    }
++  }
+   scatter_tx_.swap();
+   extinction_tx_.swap();
+ 
+diff --git a/source/blender/draw/engines/eevee/eevee_volume_shared.hh b/source/blender/draw/engines/eevee/eevee_volume_shared.hh
+index 38342194..b38fe420 100644
+--- a/source/blender/draw/engines/eevee/eevee_volume_shared.hh
++++ b/source/blender/draw/engines/eevee/eevee_volume_shared.hh
+@@ -57,7 +57,7 @@ struct [[host_shared]] VolumesInfoData {
+   /* Amount of history to blend during the scatter phase. */
+   float history_opacity;
+ 
+-  float _pad1;
++  int age_depth_enabled;
+ };
+ 
+ #ifndef GPU_SHADER
+diff --git a/source/blender/draw/engines/eevee/shaders/eevee_volume.bsl.hh b/source/blender/draw/engines/eevee/shaders/eevee_volume.bsl.hh
+index 24a111d1..45378356 100644
+--- a/source/blender/draw/engines/eevee/shaders/eevee_volume.bsl.hh
++++ b/source/blender/draw/engines/eevee/shaders/eevee_volume.bsl.hh
+@@ -206,10 +206,37 @@ template void foreach_visible<volume::LightEvalCtx, volume::Scatter>(
+ 
+ namespace eevee::volume {
+ 
++/* AGE: find a conservative upper bound for all pixels that can sample this column.
++ * Four parent cells cover the 3x3 interpolation footprint, including partial edge tiles.
++ * HiZ stores maximum screen depth. Leave sky and invalid projections unbounded. */
++int age_slice_count(const Uniform &uni, const ViewMatrices view, const HiZ &hiz, int2 tile)
++{
++  int count = uni.uniform_buf.volumes.tex_size.z;
++  if (uni.uniform_buf.volumes.age_depth_enabled == 0 ||
++      uni.uniform_buf.volumes.history_opacity > 0.0f || volume_uses_radial_depth(uni)) {
++    return count;
++  }
++  int lod = uni.uniform_buf.volumes.tile_size_lod + 1;
++  int2 lo = max(tile - int2(1), int2(0)) / 2;
++  int2 hi = min(tile + int2(1), uni.uniform_buf.volumes.tex_size.xy - int2(1)) / 2;
++  float d = max(texelFetch(hiz.hiz_tx, lo, lod).r, texelFetch(hiz.hiz_tx, hi, lod).r);
++  d = max(d, texelFetch(hiz.hiz_tx, int2(lo.x, hi.y), lod).r);
++  d = max(d, texelFetch(hiz.hiz_tx, int2(hi.x, lo.y), lod).r);
++  if (d >= 1.0f) {
++    return count;
++  }
++  float z = view_z_to_volume_z(uni, view, view.depth_screen_to_view(d));
++  if (z >= 0.0f && z < 1.0f) {
++    return min(count, int(ceil(z * float(count))) + 2);
++  }
++  return count;
++}
++
+ /* Step 2 : Evaluate all light scattering for each froxels.
+  * Also do the temporal reprojection to fight aliasing artifacts. */
+ [[compute, local_size(VOLUME_GROUP_SIZE, VOLUME_GROUP_SIZE, VOLUME_GROUP_SIZE)]]
+ void scatter_main([[resource_table]] Scatter &srt,
++                  [[resource_table]] const HiZ &hiz,
+                   [[resource_table]] const Uniform &uni,
+                   [[resource_table]] const draw::View &views,
+                   [[resource_table]] const Sampling &sampling,
+@@ -224,6 +251,11 @@ void scatter_main([[resource_table]] Scatter &srt,
+ 
+   const ViewMatrices view = views.get(0);
+ 
++  if (froxel.z >= age_slice_count(uni, view, hiz, froxel.xy)) {
++    /* Integration uses the same bound, and offline rendering never samples history. */
++    return;
++  }
++
+   /* Emission. */
+   float3 scattering = imageLoadFast(props.in_emission_img, froxel).rgb;
+   float3 extinction = imageLoadFast(props.in_extinction_img, froxel).rgb;
+@@ -310,6 +342,7 @@ struct Integrate {
+  * scattered back to the viewer and the amount of transmittance. */
+ [[compute, local_size(VOLUME_INTEGRATION_GROUP_SIZE, VOLUME_INTEGRATION_GROUP_SIZE, 1)]]
+ void integration_main([[resource_table]] Integrate &srt,
++                      [[resource_table]] const HiZ &hiz,
+                       [[resource_table]] const draw::View &views,
+                       [[resource_table]] const Uniform &uni,
+                       [[global_invocation_id]] const uint3 global_id)
+@@ -349,7 +382,8 @@ void integration_main([[resource_table]] Integrate &srt,
+     prev_ray_len = view_cell.z;
+   }
+ 
+-  for (int i = 0; i <= uni.uniform_buf.volumes.tex_size.z; i++) {
++  int slice_count = age_slice_count(uni, view, hiz, texel);
++  for (int i = 0; i < slice_count; i++) {
+     int3 froxel = int3(texel, i);
+ 
+     float3 froxel_scattering = texelFetch(srt.in_scattering_tx, froxel, 0).rgb;
